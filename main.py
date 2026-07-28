@@ -1,141 +1,124 @@
+"""
+chatwoot-audio — transcodifica áudio para M4A/AAC com faststart.
+
+Motivo de existir: voice notes do Telegram chegam como OGG/Opus. O player do
+Chatwoot não consegue calcular a duração de um Ogg no primeiro carregamento
+(a duração vive no fim do stream) e o Safari/iOS não toca o container Ogg de
+jeito nenhum. Em M4A com `-movflags +faststart` a duração fica nos primeiros
+bytes do arquivo, e o formato toca em todo lugar.
+"""
+
 import os
-from urllib.parse import urlencode
+import shutil
+import subprocess
+import tempfile
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-from playwright.sync_api import sync_playwright
+from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi.responses import Response
 
-app = FastAPI()
+# ---------------------------------------------------------------- config
 
-AP_EMAIL = os.environ["AP_EMAIL"]
-AP_SENHA = os.environ["AP_SENHA"]
-BASE_URL = "https://app.apcontrole.com.br"
+# Segredo compartilhado. Se definido, o header X-Auth-Token passa a ser
+# obrigatório. Deixe vazio só se o serviço não estiver exposto na internet.
+AUTH_TOKEN = os.getenv("AUTH_TOKEN", "")
+
+# Teto de tamanho. A Bot API do Telegram já não entrega acima de 20 MB,
+# então 25 MB é folga suficiente.
+MAX_BYTES = int(os.getenv("MAX_BYTES", str(25 * 1024 * 1024)))
+
+# Bitrate do AAC. 64k é bom para voz; suba para 96k/128k se for música.
+AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "64k")
+
+# Timeout do ffmpeg, em segundos.
+FFMPEG_TIMEOUT = int(os.getenv("FFMPEG_TIMEOUT", "60"))
+
+app = FastAPI(title="chatwoot-audio", version="1.0.0")
 
 
-def _login(page):
-    page.goto(f"{BASE_URL}/", timeout=30000)
-    page.fill("input[name='LoginForm[email]']", AP_EMAIL)
-    page.fill("input[name='LoginForm[password]']", AP_SENHA)
-    page.click("button[type='submit']")
-    page.wait_for_load_state("networkidle", timeout=30000)
-    if "login" in page.url:
-        raise RuntimeError(f"Login falhou, parou em {page.url}")
+def _check_auth(token: str | None) -> None:
+    if AUTH_TOKEN and token != AUTH_TOKEN:
+        raise HTTPException(status_code=401, detail="token inválido")
 
 
-class FiltroBoletos(BaseModel):
-    id_condominio: int
-    data_inicio: str                  # emissão, "2026-06-01"
-    data_final: str                   # emissão, "2026-06-30"
-    unidade_id: int | None = None     # id interno, ex.: 281776
-    apenas_em_aberto: bool = False
+# ---------------------------------------------------------------- rotas
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    """Liveness probe. Confirma também que o ffmpeg existe na imagem."""
+    return {
+        "status": "ok",
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "auth_required": bool(AUTH_TOKEN),
+    }
 
 
-@app.get("/unidades/{id_condominio}")
-def unidades(id_condominio: int):
-    url = (f"{BASE_URL}/financeiro/boleto/listagem"
-           f"?BoletoSearch[idCondominio][]={id_condominio}")
+@app.post("/transcode")
+async def transcode(
+    file: UploadFile = File(...),
+    x_auth_token: str | None = Header(default=None),
+):
+    """
+    Recebe um arquivo de áudio (multipart, campo `file`) e devolve M4A/AAC.
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
+    Os headers da resposta são a parte que importa para o n8n: é deles que ele
+    tira o mimeType e o fileName do binário. Sem isso, o Chatwoot infere o tipo
+    pela extensão e erra (foi assim que o `.oga` virou `audio/opus`).
+    """
+    _check_auth(x_auth_token)
+
+    data = await file.read()
+
+    if not data:
+        raise HTTPException(status_code=400, detail="arquivo vazio")
+    if len(data) > MAX_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"arquivo com {len(data)} bytes, limite é {MAX_BYTES}",
+        )
+
+    with tempfile.TemporaryDirectory() as workdir:
+        src = os.path.join(workdir, "input")
+        dst = os.path.join(workdir, "output.m4a")
+
+        with open(src, "wb") as fh:
+            fh.write(data)
+
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-y",
+            "-i", src,
+            "-vn",                        # descarta vídeo (video_note vira só áudio)
+            "-c:a", "aac",
+            "-b:a", AUDIO_BITRATE,
+            "-movflags", "+faststart",    # moov atom no início = duração imediata
+            dst,
+        ]
+
         try:
-            _login(page)
-            page.goto(url, timeout=60000)
-            page.wait_for_load_state("networkidle", timeout=60000)
+            proc = subprocess.run(cmd, capture_output=True, timeout=FFMPEG_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise HTTPException(status_code=504, detail="ffmpeg estourou o timeout")
 
-            itens = []
-            for opt in page.query_selector_all(
-                    "select#boletosearch-unidadesearch option"):
-                valor = opt.get_attribute("value")
-                if valor:
-                    itens.append({"id": int(valor),
-                                  "nome": opt.inner_text().strip()})
+        if proc.returncode != 0:
+            raise HTTPException(
+                status_code=422,
+                detail="ffmpeg falhou: " + proc.stderr.decode(errors="replace")[:500],
+            )
 
-            return {"total": len(itens), "unidades": itens}
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
-        finally:
-            browser.close()
+        with open(dst, "rb") as fh:
+            out = fh.read()
 
+    base = os.path.splitext(os.path.basename(file.filename or "audio"))[0]
 
-@app.post("/listar")
-def listar(filtro: FiltroBoletos):
-    params = [
-        ("BoletoSearch[idCondominio][]", str(filtro.id_condominio)),
-        ("BoletoSearch[dataInicio]", filtro.data_inicio),
-        ("BoletoSearch[dataFinal]", filtro.data_final),
-        ("BoletoSearch[statusBoleto][]", "aguardando"),
-        ("BoletoSearch[statusBoleto][]", "pago"),
-        ("BoletoSearch[statusBoleto][]", "aguardandoSincronizacao"),
-        ("BoletoSearch[tipoBoleto]", "3"),
-    ]
-    if filtro.unidade_id:
-        params.append(("BoletoSearch[unidadeSearch][]", str(filtro.unidade_id)))
-
-    url = f"{BASE_URL}/financeiro/boleto/listagem?{urlencode(params)}"
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
-        try:
-            _login(page)
-            page.goto(url, timeout=60000)
-            page.wait_for_load_state("networkidle", timeout=60000)
-
-            boletos = []
-            for linha in page.query_selector_all("tr[data-key]"):
-                link_wpp = linha.query_selector("a[data-text]")
-                hash_link = None
-                if link_wpp:
-                    texto = link_wpp.get_attribute("data-text") or ""
-                    if "i=" in texto:
-                        hash_link = texto.split("i=")[-1]
-
-                c = [x.inner_text().strip()
-                     for x in linha.query_selector_all("td")]
-
-                # nome e e-mail vêm no title do span da unidade
-                morador, email = None, None
-                span_unid = linha.query_selector(
-                    "td[data-col-seq='5'] span[title]")
-                if span_unid:
-                    t = span_unid.get_attribute("title") or ""
-                    if "| E-mail:" in t:
-                        morador, email = [x.strip()
-                                          for x in t.split("| E-mail:")]
-                    else:
-                        morador = t.strip()
-
-                boletos.append({
-                    "id": linha.get_attribute("data-key"),
-                    "hash": hash_link,
-                    "url_pdf": (f"{BASE_URL}/site/print-boleto?i={hash_link}"
-                                "&view=0&download=1") if hash_link else None,
-                    "sequencial": c[2] if len(c) > 2 else None,
-                    "origem": c[3] if len(c) > 3 else None,
-                    "unidade": c[4] if len(c) > 4 else None,
-                    "bloco": c[5] if len(c) > 5 else None,
-                    "morador": morador,
-                    "email": email,
-                    "emissao": c[6] if len(c) > 6 else None,
-                    "competencia": c[7] if len(c) > 7 else None,
-                    "vencimento": c[8] if len(c) > 8 else None,
-                    "valor": c[9] if len(c) > 9 else None,
-                    "valor_pago": c[10] if len(c) > 10 else None,
-                    "situacao": c[11] if len(c) > 11 else None,
-                    "registro": c[13] if len(c) > 13 else None,
-                })
-
-            if filtro.apenas_em_aberto:
-                boletos = [b for b in boletos if b["situacao"] != "Pago"]
-
-            return {"total": len(boletos), "boletos": boletos}
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
-        finally:
-            browser.close()
+    return Response(
+        content=out,
+        media_type="audio/mp4",
+        headers={
+            "Content-Disposition": f'attachment; filename="{base}.m4a"',
+            "X-Original-Size": str(len(data)),
+            "X-Output-Size": str(len(out)),
+        },
+    )
