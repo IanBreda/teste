@@ -1,9 +1,16 @@
-import numpy as np
+from fastapi import FastAPI
+from pydantic import BaseModel
 
-n_lances = int(input('Digite o numero de lances: '))
-resultados = np.random.randint(1, 7, size=n_lances)
-frequencia = np.bincount(resultados)[1:]
+app = FastAPI()
 
-print(f'frequencia de cada numero: {frequencia}')
-porcent = (frequencia/n_lances)*100
-print(f'porcentagem de cada numero: {porcent}')
+class Entrada(BaseModel):
+    texto: str
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+@app.post("/processar")
+def processar(dados: Entrada):
+    resultado = dados.texto.upper()
+    return {"resultado": resultado}
