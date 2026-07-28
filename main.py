@@ -1,11 +1,36 @@
+import os
 from urllib.parse import urlencode
+
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
+from playwright.sync_api import sync_playwright
+
+app = FastAPI()
+
+AP_EMAIL = os.environ["AP_EMAIL"]
+AP_SENHA = os.environ["AP_SENHA"]
+BASE_URL = "https://app.apcontrole.com.br"
+
+
+def _login(page):
+    page.goto(f"{BASE_URL}/", timeout=30000)
+    page.fill("input[name='LoginForm[email]']", AP_EMAIL)
+    page.fill("input[name='LoginForm[password]']", AP_SENHA)
+    page.click("button[type='submit']")
+    page.wait_for_load_state("networkidle", timeout=30000)
+    if "login" in page.url:
+        raise RuntimeError(f"Login falhou, parou em {page.url}")
 
 
 class FiltroBoletos(BaseModel):
     id_condominio: int
     data_inicio: str   # "2026-06-01"
     data_final: str    # "2026-06-30"
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 
 @app.post("/listar")
