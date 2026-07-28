@@ -24,8 +24,10 @@ def _login(page):
 
 class FiltroBoletos(BaseModel):
     id_condominio: int
-    data_inicio: str   # "2026-06-01"
-    data_final: str    # "2026-06-30"
+    data_inicio: str          # emissão, "2026-06-01"
+    data_final: str           # emissão, "2026-06-30"
+    unidade: str | None = None        # ex.: "Casa 021" ou só "21"
+    apenas_em_aberto: bool = False
 
 
 @app.get("/health")
@@ -95,6 +97,21 @@ def listar(filtro: FiltroBoletos):
                     "situacao": c[11] if len(c) > 11 else None,
                     "registro": c[13] if len(c) > 13 else None,
                 })
+
+            if filtro.unidade:
+                alvo = filtro.unidade.strip().lower()
+                digitos = "".join(ch for ch in alvo if ch.isdigit())
+                def bate(b):
+                    u = (b["unidade"] or "").strip().lower()
+                    if alvo in u:
+                        return True
+                    return bool(digitos) and digitos.lstrip("0") == \
+                        "".join(ch for ch in u if ch.isdigit()).lstrip("0")
+                boletos = [b for b in boletos if bate(b)]
+
+            if filtro.apenas_em_aberto:
+                boletos = [b for b in boletos
+                           if b["situacao"] != "Pago"]
 
             return {"total": len(boletos), "boletos": boletos}
         except Exception as e:
