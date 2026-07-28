@@ -63,16 +63,40 @@ def listar(filtro: FiltroBoletos):
                     if "i=" in texto:
                         hash_link = texto.split("i=")[-1]
 
-                celulas = [c.inner_text().strip()
-                           for c in linha.query_selector_all("td")]
+                c = [x.inner_text().strip()
+                     for x in linha.query_selector_all("td")]
+
+                # nome e e-mail vêm no title do span da unidade
+                morador, email = None, None
+                span_unid = linha.query_selector("td[data-col-seq='5'] span[title]")
+                if span_unid:
+                    t = span_unid.get_attribute("title") or ""
+                    if "| E-mail:" in t:
+                        morador, email = [p.strip() for p in t.split("| E-mail:")]
+                    else:
+                        morador = t.strip()
 
                 boletos.append({
                     "id": linha.get_attribute("data-key"),
                     "hash": hash_link,
-                    "celulas": celulas,
+                    "url_pdf": (f"{BASE_URL}/site/print-boleto?i={hash_link}"
+                                "&view=0&download=1") if hash_link else None,
+                    "sequencial": c[2] if len(c) > 2 else None,
+                    "origem": c[3] if len(c) > 3 else None,
+                    "unidade": c[4] if len(c) > 4 else None,
+                    "bloco": c[5] if len(c) > 5 else None,
+                    "morador": morador,
+                    "email": email,
+                    "emissao": c[6] if len(c) > 6 else None,
+                    "competencia": c[7] if len(c) > 7 else None,
+                    "vencimento": c[8] if len(c) > 8 else None,
+                    "valor": c[9] if len(c) > 9 else None,
+                    "valor_pago": c[10] if len(c) > 10 else None,
+                    "situacao": c[11] if len(c) > 11 else None,
+                    "registro": c[13] if len(c) > 13 else None,
                 })
 
-            return {"url_usada": url, "total": len(boletos), "boletos": boletos}
+            return {"total": len(boletos), "boletos": boletos}
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
         finally:
