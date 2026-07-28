@@ -24,15 +24,43 @@ def _login(page):
 
 class FiltroBoletos(BaseModel):
     id_condominio: int
-    data_inicio: str          # emissão, "2026-06-01"
-    data_final: str           # emissão, "2026-06-30"
-    unidade: str | None = None        # ex.: "Casa 021" ou só "21"
+    data_inicio: str                  # emissão, "2026-06-01"
+    data_final: str                   # emissão, "2026-06-30"
+    unidade_id: int | None = None     # id interno, ex.: 281776
     apenas_em_aberto: bool = False
 
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/unidades/{id_condominio}")
+def unidades(id_condominio: int):
+    url = (f"{BASE_URL}/financeiro/boleto/listagem"
+           f"?BoletoSearch[idCondominio][]={id_condominio}")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        try:
+            _login(page)
+            page.goto(url, timeout=60000)
+            page.wait_for_load_state("networkidle", timeout=60000)
+
+            itens = []
+            for opt in page.query_selector_all(
+                    "select#boletosearch-unidadesearch option"):
+                valor = opt.get_attribute("value")
+                if valor:
+                    itens.append({"id": int(valor),
+                                  "nome": opt.inner_text().strip()})
+
+            return {"total": len(itens), "unidades": itens}
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+        finally:
+            browser.close()
 
 
 @app.post("/listar")
@@ -46,6 +74,9 @@ def listar(filtro: FiltroBoletos):
         ("BoletoSearch[statusBoleto][]", "aguardandoSincronizacao"),
         ("BoletoSearch[tipoBoleto]", "3"),
     ]
+    if filtro.unidade_id:
+        params.append(("BoletoSearch[unidadeSearch][]", str(filtro.unidade_id)))
+
     url = f"{BASE_URL}/financeiro/boleto/listagem?{urlencode(params)}"
 
     with sync_playwright() as p:
@@ -70,11 +101,13 @@ def listar(filtro: FiltroBoletos):
 
                 # nome e e-mail vêm no title do span da unidade
                 morador, email = None, None
-                span_unid = linha.query_selector("td[data-col-seq='5'] span[title]")
+                span_unid = linha.query_selector(
+                    "td[data-col-seq='5'] span[title]")
                 if span_unid:
                     t = span_unid.get_attribute("title") or ""
                     if "| E-mail:" in t:
-                        morador, email = [p.strip() for p in t.split("| E-mail:")]
+                        morador, email = [x.strip()
+                                          for x in t.split("| E-mail:")]
                     else:
                         morador = t.strip()
 
@@ -98,20 +131,8 @@ def listar(filtro: FiltroBoletos):
                     "registro": c[13] if len(c) > 13 else None,
                 })
 
-            if filtro.unidade:
-                alvo = filtro.unidade.strip().lower()
-                digitos = "".join(ch for ch in alvo if ch.isdigit())
-                def bate(b):
-                    u = (b["unidade"] or "").strip().lower()
-                    if alvo in u:
-                        return True
-                    return bool(digitos) and digitos.lstrip("0") == \
-                        "".join(ch for ch in u if ch.isdigit()).lstrip("0")
-                boletos = [b for b in boletos if bate(b)]
-
             if filtro.apenas_em_aberto:
-                boletos = [b for b in boletos
-                           if b["situacao"] != "Pago"]
+                boletos = [b for b in boletos if b["situacao"] != "Pago"]
 
             return {"total": len(boletos), "boletos": boletos}
         except Exception as e:
